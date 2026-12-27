@@ -1,0 +1,78 @@
+name: Sync JWRT Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync"
+        required: true
+        default: "JWRT-20261227"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync all release assets from upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          SRC: jiange6666/JWRT
+        run: |
+          set -euo pipefail
+          DST="$GITHUB_REPOSITORY"
+          mkdir -p assets_tmp
+          gh api "repos/$SRC/releases/tags/$TAG" > /tmp/src_rel.json
+          jq -r '.assets[] | [.name, (.size|tostring), .browser_download_url] | @tsv' /tmp/src_rel.json > /tmp/assets.tsv
+          echo "Upstream assets: $(wc -l < /tmp/assets.tsv)"
+          if ! gh api "repos/$DST/releases/tags/$TAG" > /tmp/dst_rel.json 2>/dev/null; then
+            gh api "repos/$DST/releases" \
+              -f tag_name="$TAG" -f name="$TAG" \
+              -f body="$(jq -r '.body // ""' /tmp/src_rel.json)" \
+              -F draft=false -F prerelease=false > /tmp/dst_rel.json
+          fi
+          REL_ID=$(jq -r '.id' /tmp/dst_rel.json)
+          gh api "repos/$DST/releases/$REL_ID/assets" --paginate > /tmp/dst_assets.json
+          while IFS=$'\t' read -r name size url; do
+            dest="assets_tmp/$name"
+            if [ ! -f "$dest" ] || [ "$(stat -c%s "$dest")" != "$size" ]; then
+              echo "Downloading $name ($size bytes)"
+              curl -fL --retry 5 --retry-all-errors --connect-timeout 30 -o "$dest" "$url"
+            fi
+            if [ "$(stat -c%s "$dest")" != "$size" ]; then
+              echo "Size mismatch: $name" >&2
+              exit 1
+            fi
+            exist_size=$(jq -r --arg n "$name" '.[] | select(.name==$n) | .size' /tmp/dst_assets.json | head -n1 || true)
+            if [ "$exist_size" = "$size" ]; then
+              echo "Skip existing: $name"
+              continue
+            fi
+            echo "Uploading $name"
+            gh release upload "$TAG" "$dest" --clobber --repo "$DST"
+          done < /tmp/assets.tsv
+          if [ -f assets_tmp/sha256sums ]; then
+            python3 - <<'PY'
+          import hashlib, os, re
+          bad = []
+          checked = 0
+          for line in open('assets_tmp/sha256sums', encoding='utf-8', errors='replace'):
+              m = re.match(r'^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$', line)
+              if not m:
+                  continue
+              expected, name = m.group(1).lower(), m.group(2).strip()
+              p = os.path.join('assets_tmp', name)
+              if not os.path.exists(p):
+                  continue
+              h = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+              checked += 1
+              if h != expected:
+                  bad.append(name)
+          print(f"SHA256 checked: {checked}, mismatches: {len(bad)}")
+          if bad:
+              raise SystemExit('SHA256 mismatch: ' + ', '.join(bad))
+          PY
+          fi
+          echo "DONE: $(jq '.assets | length' /tmp/dst_assets.json) existing before, synced $TAG"
